@@ -1,35 +1,103 @@
-# YoPay — Problem Statement
+# YoPay
 
-## 1. Problem Statement
+YoPay is a digital wallet Backend API supporting sandbox top-ups, wallet-to-wallet transfers, and payments/withdrawals. It is built to maintain balance consistency, prevent duplicate charges, and keep transaction statuses clear under network timeouts, retries, and concurrent requests.
 
-Digital payment systems allow users to transfer and manage money conveniently. However, users may experience problems when transactions fail, are processed more than once, or result in inconsistent balance records.
+> **Status:** Design complete (`SRS-YOPAY-001` v1.1 & `RFC-TDD-YOPAY-001` Draft v0.4) — pending mentor review before starting Phase 0 implementation.
 
-These issues can reduce user trust, particularly when a transaction's status is unclear or the balance displayed does not accurately reflect the actual transaction history.
+## Problem Statement
 
-YoPay aims to address these challenges by providing a reliable simulated digital wallet system that prioritizes transaction integrity, consistency, and transparency.
+When a network timeout, client retry, or concurrent request hits a payment system, users can experience deducted balances with unclear transaction statuses, duplicate charges, or balance mismatches against recorded history. Review of official GoPay and DANA documentation alongside Bank Indonesia educational materials indicates that interrupted transactions, ambiguous statuses, and delayed refunds are relevant concerns in digital wallets—though those sources do not establish how frequently they occur.
 
-The system will focus on ensuring that transactions are processed correctly, duplicate transactions are prevented, and wallet balances remain consistent with recorded transaction histories.
+Because no single mechanism eliminates every failure mode, YoPay combines idempotency, ACID database transactions, ordered row-level locking, an explicit state machine with verified reconciliation, and an append-only double-entry ledger inside a single-node modular monolith.
 
-The project will simulate core wallet functionalities, including top-up and money transfer, while exploring backend mechanisms such as transaction lifecycle management, idempotency, ledger-based accounting, reconciliation, and failure handling.
+## Core Scope & Planned API Surface
 
-## 2. Supporting Evidence and Engineering Approach
+YoPay supports three core balance-mutating operations alongside authentication, wallet management, transaction history, and webhook settlement (documented via OpenAPI):
 
-### Supporting Evidence
+| Method & Endpoint | Auth | `Idempotency-Key` | Purpose |
+| :--- | :--- | :--- | :--- |
+| `POST /auth/register` | Public | No | Register user and atomically provision a zero-balance wallet |
+| `POST /auth/login` | Public | No | Authenticate credentials and issue an access token |
+| `GET /wallets/me` | Bearer | No | Retrieve the authenticated user's wallet balance (anti-BOLA) |
+| `GET /wallets/:id/transactions` | Bearer | No | Paginated chronological ledger history with reversal links |
+| `POST /transactions/top-ups` | Bearer | Required | Initiate a top-up via the simulated payment partner |
+| `POST /transactions/transfers` | Bearer | Required | Atomic wallet-to-wallet transfer |
+| `POST /transactions/payments` | Bearer | Required | Payment or withdrawal from a user's wallet |
+| `GET /transactions/:id` | Bearer | No | Query explicit transaction state (`PENDING`, `COMPLETED`, `FAILED`, `REVERSED`) |
+| `POST /webhooks/payment-partner` | Signature | Event ID | Verify partner signature and settle top-ups idempotently |
 
-Based on research into official GoPay and DANA documentation, as well as educational materials from Bank Indonesia, there are documented scenarios involving failed or interrupted transactions, deducted balances, unclear transaction statuses, and refund processes that require additional time.
+## Architecture & Engineering Safeguards
 
-These findings indicate that transaction uncertainty and failure handling are relevant concerns in digital payment systems. However, the available sources do not establish how frequently these problems occur.
+```mermaid
+flowchart TB
+    Client["Client / API Tester<br/>(or Minimal UI)"]
 
-### Engineering Approach
+    subgraph YoPay["YoPay Backend API (NestJS 12) — Modular Monolith"]
+        direction TB
+        Auth["Auth & Ownership Guard"]
+        Wallet["Wallet Module"]
+        Tx["Transaction & Idempotency Module"]
+        Ledger["Ledger & Audit Module"]
+        Recon["Reconciliation Flow"]
+    end
 
-No single mechanism can absolutely guarantee that transaction failures will never occur. Therefore, digital payment systems need to combine several engineering mechanisms to maintain transaction integrity and handle unexpected conditions.
+    Partner["Sandbox Payment Partner<br/>(Simulated)"]
+    DB[("PostgreSQL 18 (18.7)<br/>Users, Wallets, Transactions,<br/>Ledger Entries, Audit/Webhooks")]
 
-The mechanisms YoPay will explore include:
+    Client -->|"HTTPS / JSON<br/>Bearer Token + Idempotency-Key"| YoPay
+    Partner -->|"Signed Webhook (POST)"| YoPay
+    YoPay -->|"Top-Up / Status Inquiry<br/>(OUTSIDE DB TX / LOCK)"| Partner
+    YoPay -->|"SQL / ACID TX<br/>(SELECT ... FOR UPDATE)"| DB
+```
 
-- **Idempotency:** Prevents duplicate transaction processing when the same request is submitted repeatedly.
-- **Atomic Transactions:** Maintains consistency across related database operations, particularly balance updates.
-- **Concurrency Control:** Handles simultaneous transactions safely to prevent conflicting balance updates.
-- **Transaction State Management:** Tracks transaction progress and handles uncertain transaction statuses.
-- **Ledger and Transaction History:** Maintains traceable records of balance movements.
 
-The effectiveness of these mechanisms will be evaluated through testing involving transaction failures, duplicate requests, and concurrent transactions.
+
+
+External HTTP calls to the sandbox payment partner stay outside database transaction blocks and row-level locks to avoid holding locks across slow or timed-out network requests.
+
+- **Idempotency (≥ 24-hour window):** Database-enforced `UNIQUE` keys paired with canonical payload hashing distinguish safe retries (replay original result) from altered payloads (`409`/`422`) and in-flight requests (`409`/`425` with `Retry-After`).
+- **ACID Concurrency & Deadlock Prevention:** Balance checks, wallet updates, ledger writes, and status updates run inside a single `Read Committed` ACID transaction. Reciprocal transfers lock target wallet IDs in ascending order using `SELECT ... FOR UPDATE` to mitigate circular-wait deadlocks.
+- **Explicit State Machine & Verified Recovery:** Allowed transitions are strictly constrained (`PENDING -> COMPLETED`, `PENDING -> FAILED`, `COMPLETED -> REVERSED`). Timed-out `PENDING` transactions trigger a partner status inquiry before any reversal or refund—never an unverified auto-refund.
+- **Immutable Double-Entry Ledger:** Monetary amounts use integer minor units (`BIGINT`, no floating-point types), recorded as balanced `DEBIT`/`CREDIT` pairs (`SUM(DEBIT) - SUM(CREDIT) = 0`) with UTC timestamps. Corrections use new reversal entries instead of `UPDATE`/`DELETE`.
+- **Security Controls:** Ownership checks derived strictly from verified tokens (anti-BOLA), strict DTO allowlisting (anti-Mass Assignment), adaptive password hashing (Argon2id or bcrypt), and constant-time HMAC webhook verification with event-ID deduplication.
+
+## Planned Tech Stack
+
+| Layer | Technology / Version | Role in YoPay |
+| :--- | :--- | :--- |
+| **Database** | PostgreSQL `18.7` | Primary ACID store; enables built-in `uuidv7()` and `RETURNING old/new` |
+| **ORM** | Prisma ORM 7 (`@prisma/client` `7.10.1`, `prisma@7` CLI) | Typed CRUD with raw SQL escape hatch for locking, `CHECK`, and ledger rules |
+| **Framework** | NestJS 12 (`12.7.4`) | Modular monolith REST API (ESM-only core packages) |
+| **Language** | TypeScript `^6` | Matches `@nestjs/schematics` 12 peer dependency |
+| **Runtime** | Node.js `26.15.1` LTS ('Lithium') | Production, Docker container, and load-testing runtime |
+| **Package Manager** | Bun `v1.4.5` | Dependency installation (`bun install`, `bun.lock`); no Bun-only runtime APIs |
+| **Tooling & Docs** | Docker Compose, OpenAPI | Reproducible local/test stack (PG 18 volume mounted at `/var/lib/postgresql`) and API spec |
+
+**Why Redis is deferred in v1.0:** Putting Redis on the critical money path early can introduce dual-write drift, in-memory eviction risk for 24-hour idempotency keys, and fragile distributed lock TTLs on a single-database architecture. Redis is planned for **v1.1** strictly outside the money path (for example, distributed rate limiting or reconciliation job queues).
+
+## Documentation
+
+- **SRS (`SRS-YOPAY-001` v1.1):** [`docs/SRS-YOPAY-001.md`](docs/SRS-YOPAY-001.md) — IEEE Std 830-1998 Annex A.5 baseline (also tracked in [Linear](https://linear.app/yopay/document/software-requirements-specification-srs-938e120e9092)).
+- **RFC / TDD (`RFC-TDD-YOPAY-001` Draft v0.4):** Combined architecture decision record & technical design doc (link to be added once finalized / committed to `docs/`).
+
+> **Open Design Decisions (Pending Mentor Review):** `PR-02` pending reconciliation timeout (`30s` vs `5m`), `PR-03` concurrent load target (`20` vs `50` parallel requests/wallet), held-funds modeling, `idempotency_key` uniqueness scope, per-table PK mapping (`uuidv7()` vs `BIGINT`), JSON monetary wire format (`string` vs `number`), ledger immutability enforcement layer, and v1.1 Redis fail-open/fail-closed policy.
+
+## Implementation Roadmap
+
+- [x] **Requirements & Initial Design:** Complete `SRS-YOPAY-001` v1.1 and draft `RFC-TDD-YOPAY-001` v0.4.
+- [ ] **Phase 0 — Design Lock & Environment Setup:** Resolve open questions, lock versions (`.nvmrc`, `Dockerfile`, `bun.lock`, `prisma@7`, `typescript@^6`), configure PostgreSQL `18.7` Docker Compose, and scaffold NestJS global validation.
+- [ ] **Phase 1 — Data Foundation & Minimal Auth:** Initial schema and SQL migrations (`users`, `wallets`, `transactions`, `ledger_entries`, audit/webhook tables), registration/login, and anti-BOLA guards.
+- [ ] **Phase 2 — Internal Flows (Transfers & Payments):** Double-entry accounting, 24-hour idempotency, ordered `SELECT ... FOR UPDATE` ACID transactions, plus real-PostgreSQL integration and concurrency tests.
+- [ ] **Phase 3 — External Flows (Top-Up, Webhooks & Reconciliation):** Simulated payment partner, HMAC webhook verification and deduplication, verified `PENDING` reconciliation, status query, and paginated history.
+- [ ] **Phase 4 — v1.0 Verification & Finalization:** OpenAPI spec, clean Docker smoke test, and documented test results (targets: 0% balance anomalies, 0 unhandled deadlocks, balanced ledger, 0 duplicate mutations).
+- [ ] **v1.1 (Planned Extension):** Redis outside the money path for distributed rate limiting (`429` + `Retry-After`) or reconciliation job queues.
+
+## Local Setup
+
+Setup instructions (`docker compose up`, environment variables, migrations, and integration tests against PostgreSQL `18.7`) will be added in **Phase 0** once the application skeleton is committed.
+
+## Out of Scope (v1.0)
+
+- Full e-money issuer regulatory compliance (e-KYC, statutory balance caps, AML/CFT reporting, disaster recovery center).
+- Microservices decomposition, cross-node distributed locking, and multi-region deployment.
+- Bi-temporal ledger adjustments (optional post-portfolio) and a full-scale graphical UI.
