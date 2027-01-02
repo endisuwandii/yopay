@@ -28,26 +28,30 @@ YoPay supports three core balance-mutating operations alongside authentication, 
 
 ## Architecture & Engineering Safeguards
 
-```text
-+-----------------------+        HTTPS / JSON         +-----------------------------------+
-|  Client / API Tester  | --------------------------> |   YoPay Backend API (NestJS 12)   |
-|  (or Minimal UI)      |   Bearer Token +            |  Modular Monolith:                |
-+-----------------------+   Idempotency-Key           |  - Auth & Ownership Guard         |
-                                                      |  - Wallet Module                  |
-+-----------------------+   Signed Webhook (POST)     |  - Transaction & Idempotency Mod. |
-|  Sandbox Payment      | --------------------------> |  - Ledger & Audit Module          |
-|  Partner (Simulated)  | <-------------------------- |  - Reconciliation Flow            |
-+-----------------------+   Top-Up / Status Inquiry   +-----------------------------------+
-                            (OUTSIDE DB TX / LOCK)                     |
-                                                                       | SQL / ACID TX
-                                                                       | (SELECT ... FOR UPDATE)
-                                                                       v
-                                                      +-----------------------------------+
-                                                      |     PostgreSQL 18 (18.7)          |
-                                                      |  Users, Wallets, Transactions,    |
-                                                      |  Ledger Entries, Audit/Webhooks   |
-                                                      +-----------------------------------+
+```mermaid
+flowchart TB
+    Client["Client / API Tester<br/>(or Minimal UI)"]
+
+    subgraph YoPay["YoPay Backend API (NestJS 12) — Modular Monolith"]
+        direction TB
+        Auth["Auth & Ownership Guard"]
+        Wallet["Wallet Module"]
+        Tx["Transaction & Idempotency Module"]
+        Ledger["Ledger & Audit Module"]
+        Recon["Reconciliation Flow"]
+    end
+
+    Partner["Sandbox Payment Partner<br/>(Simulated)"]
+    DB[("PostgreSQL 18 (18.7)<br/>Users, Wallets, Transactions,<br/>Ledger Entries, Audit/Webhooks")]
+
+    Client -->|"HTTPS / JSON<br/>Bearer Token + Idempotency-Key"| YoPay
+    Partner -->|"Signed Webhook (POST)"| YoPay
+    YoPay -->|"Top-Up / Status Inquiry<br/>(OUTSIDE DB TX / LOCK)"| Partner
+    YoPay -->|"SQL / ACID TX<br/>(SELECT ... FOR UPDATE)"| DB
 ```
+
+
+
 
 External HTTP calls to the sandbox payment partner stay outside database transaction blocks and row-level locks to avoid holding locks across slow or timed-out network requests.
 
